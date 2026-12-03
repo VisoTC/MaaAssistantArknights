@@ -26,11 +26,13 @@
 #include "Roguelike/JieGarden/RoguelikeCoppersConfig.h"
 #include "Roguelike/RoguelikeCopilotConfig.h"
 #include "Roguelike/RoguelikeMapConfig.h"
+#include "Roguelike/RoguelikeMonthlySquadConfig.h"
 #include "Roguelike/RoguelikeRecruitConfig.h"
 #include "Roguelike/RoguelikeShoppingConfig.h"
 #include "Roguelike/RoguelikeStageEncounterConfig.h"
 #include "Roguelike/Sami/RoguelikeCollapsalParadigmConfig.h"
 #include "Roguelike/Sami/RoguelikeFoldartalConfig.h"
+#include "StrongholdProtocol/StrongholdProtocolConfig.h"
 #include "TaskData.h"
 #include "TemplResource.h"
 #include "Utils/Logger.hpp"
@@ -220,6 +222,16 @@ bool asst::ResourceLoader::load(const std::filesystem::path& path)
         }
     }
 
+    // Monthly Squad Config
+    for (auto theme : roguelike_themes) {
+        const auto monthly_squad_path = roguelike_path(theme, "monthly_squad.json"_p);
+        if (std::filesystem::exists(path / monthly_squad_path) &&
+            !load_resource<RoguelikeMonthlySquadConfig>(path / monthly_squad_path)) {
+            LogError << __FUNCTION__ << "RoguelikeMonthlySquadConfig load failed, path:" << path / monthly_squad_path;
+            return false;
+        }
+    }
+
     // Shopping Config
     for (auto theme : roguelike_themes) {
         if (!load_with_custom.template operator()<RoguelikeShoppingConfig>(
@@ -256,6 +268,15 @@ bool asst::ResourceLoader::load(const std::filesystem::path& path)
         if (!load_with_custom.template operator()<RoguelikeMapConfig>(
                 roguelike_path(theme, "map.json"_p),
                 "RoguelikeMapConfig")) {
+            return false;
+        }
+    }
+
+    const auto regulation_dir = "stronghold_protocol"_p / "regulation"_p;
+    for (const auto& file : { "purchase.json"_p, "tiles.json"_p, "strategy_grid.json"_p, "tier_badges.json"_p }) {
+        if (!load_with_custom.template operator()<StrongholdProtocolConfig>(
+                regulation_dir / file,
+                "StrongholdProtocolConfig")) {
             return false;
         }
     }

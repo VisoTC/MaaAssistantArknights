@@ -935,7 +935,8 @@
         "template": "Roguelike@MonthlySquad.png",
         "action": "ClickSelf",
         "roi": [520, 630, 270, 85],
-        "maskRange": [1, 255]
+        "maskRange": [1, 255],
+        "postDelay": 800
     },
     "Roguelike@MonthlySquadComms": {
         "Doc": "base_task 月度小队通信",
@@ -1059,7 +1060,8 @@
         "Doc": "本任务注册了插件 RoguelikeFormationTaskPlugin",
         "action": "ClickSelf",
         "roi": [817, 0, 402, 146],
-        "next": ["Roguelike@FormationConfirm"],
+        "next_Doc": "点击未生效、面板没打开时，重新识别并点击快捷编队",
+        "next": ["Roguelike@FormationConfirm", "Roguelike@QuickFormation"],
         "preDelay": 100,
         "postDelay": 2000
     },
@@ -1762,6 +1764,10 @@
     "Roguelike@StrategyChange": {
         "Doc": "RoguelikeStrategyChangeTaskPlugin",
         "baseTask": "Roguelike@StrategyChange_default"
+    },
+    "Roguelike@StrategyChange_ReachThirdFloor": {
+        "baseTask": "Roguelike@StrategyChange_default",
+        "text": ["_default", "_restart"]
     },
     "Roguelike@StrategyChange_default": {
         "algorithm": "OcrDetect",

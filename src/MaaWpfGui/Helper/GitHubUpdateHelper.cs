@@ -37,6 +37,7 @@ public static class GitHubUpdateHelper
 {
     private static readonly ILogger _logger = Log.ForContext(typeof(GitHubUpdateHelper));
     private static readonly ConcurrentDictionary<string, CachedManifest> _manifestCache = new();
+    internal const string ForkReleasesApi = "https://api.github.com/repos/VisoTC/MaaAssistantArknights/releases";
     internal const string RateLimitedErrorKey = "VersionUpdate.RateLimited";
 
     private sealed record CachedManifest(string ETag, JObject Body, int CredentialRevision);
@@ -109,12 +110,19 @@ public static class GitHubUpdateHelper
         return new(UpdateCredentialStatus.Valid, expiresAt);
     }
 
-    public static async Task<(JObject? Data, CheckUpdateRetT Ret)> RequestAsync(string url, UpdateCredentialRequest request, bool cacheManifest = false, bool rawContent = false)
+    public static Task<(JObject? Data, CheckUpdateRetT Ret)> RequestAsync(string url, UpdateCredentialRequest request, bool cacheManifest = false, bool rawContent = false) =>
+        RequestJsonAsync<JObject>(url, request, cacheManifest, rawContent);
+
+    internal static Task<(JArray? Data, CheckUpdateRetT Ret)> GetForkReleasesAsync(UpdateCredentialRequest request) =>
+        RequestJsonAsync<JArray>(ForkReleasesApi, request, cacheManifest: false, rawContent: false);
+
+    private static async Task<(T? Data, CheckUpdateRetT Ret)> RequestJsonAsync<T>(string url, UpdateCredentialRequest request, bool cacheManifest, bool rawContent)
+        where T : JToken
     {
         var credential = SettingsViewModel.VersionUpdateSettings.GitHubCredential;
         try
         {
-            var data = await GetJsonAsync(url, request, cacheManifest, rawContent).ConfigureAwait(false);
+            var data = await GetJsonAsync<T>(url, request, cacheManifest, rawContent).ConfigureAwait(false);
             if (!credential.IsCurrent(request))
             {
                 return (null, CheckUpdateRetT.NoNeedToUpdate);
@@ -201,7 +209,7 @@ public static class GitHubUpdateHelper
 
         try
         {
-            var release = await GetJsonAsync(
+            var release = await GetJsonAsync<JObject>(
                 $"{MaaUrls.GitHubApi}/repos/{segments[0]}/{segments[1]}/releases/tags/{Uri.EscapeDataString(tag)}",
                 request).ConfigureAwait(false);
             if (release?["tag_name"]?.Value<string>() != tag || release.Value<bool>("draft") || release["assets"] is not JArray assets)
@@ -246,8 +254,8 @@ public static class GitHubUpdateHelper
     }
 
     private static bool IsUpdateRepository(string owner, string repository) =>
-        owner.Equals("MaaAssistantArknights", StringComparison.OrdinalIgnoreCase) &&
-        (repository.Equals("MaaAssistantArknights", StringComparison.OrdinalIgnoreCase) || repository.Equals("MaaRelease", StringComparison.OrdinalIgnoreCase));
+        owner.Equals("VisoTC", StringComparison.OrdinalIgnoreCase) &&
+        repository.Equals("MaaAssistantArknights", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsReleaseAssetApiUrl(Uri uri, string? repository = null)
     {
@@ -262,7 +270,8 @@ public static class GitHubUpdateHelper
             segments[3] == "releases" && segments[4] == "assets" && long.TryParse(segments[5], NumberStyles.None, CultureInfo.InvariantCulture, out long id) && id > 0;
     }
 
-    private static async Task<JObject?> GetJsonAsync(string url, UpdateCredentialRequest request, bool cacheManifest = false, bool rawContent = false)
+    private static async Task<T?> GetJsonAsync<T>(string url, UpdateCredentialRequest request, bool cacheManifest = false, bool rawContent = false)
+        where T : JToken
     {
         var uri = new Uri(url);
         if (!IsGitHubApiUrl(uri))
@@ -322,8 +331,8 @@ public static class GitHubUpdateHelper
         }
 
         var json = response.StatusCode == HttpStatusCode.NotModified
-            ? cached?.Body.DeepClone() as JObject
-            : JObject.Parse(await response.Content.ReadAsStringAsync(request.CancellationToken).ConfigureAwait(false));
+            ? cached?.Body.DeepClone() as T
+            : JToken.Parse(await response.Content.ReadAsStringAsync(request.CancellationToken).ConfigureAwait(false)) as T;
         if (response.StatusCode == HttpStatusCode.NotModified &&
             !response.Headers.Contains("GitHub-Authentication-Token-Expiration"))
         {
@@ -337,7 +346,7 @@ public static class GitHubUpdateHelper
             return null;
         }
 
-        if (cacheManifest && response.StatusCode != HttpStatusCode.NotModified && json is { } manifest && GetManifestRelease(manifest) is not null)
+        if (cacheManifest && response.StatusCode != HttpStatusCode.NotModified && json is JObject manifest && GetManifestRelease(manifest) is not null)
         {
             if (response.Headers.ETag is { } etag)
             {

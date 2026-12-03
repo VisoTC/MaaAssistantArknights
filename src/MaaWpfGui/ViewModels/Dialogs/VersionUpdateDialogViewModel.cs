@@ -39,7 +39,6 @@ using MaaWpfGui.States;
 using MaaWpfGui.Utilities;
 using MaaWpfGui.ViewModels.UI;
 using MaaWpfGui.ViewModels.UserControl.Settings;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Semver;
 using Serilog;
@@ -1171,7 +1170,7 @@ public partial class VersionUpdateDialogViewModel : Screen
             }
             else
             {
-                _logger.Warning("Integrity repair: MirrorChyan download failed, falling back to maaApi");
+                _logger.Warning("Integrity repair: MirrorChyan download failed, falling back to fork GitHub releases");
             }
         }
 
@@ -1186,7 +1185,7 @@ public partial class VersionUpdateDialogViewModel : Screen
 
             _logger.Information("Integrity repair: downloading release full package {PackageName}", releasePackage.PackageName);
             OutputDownloadProgress(LocalizationHelper.GetString("VersionUpdate.IntegrityRepair.Downloading"), downloading: true, globalSource: true);
-            if ((await DownloadGithubAssets(releasePackage.DownloadUrl, releasePackage.Asset, request)).Success)
+            if ((await DownloadGithubAssets(releasePackage.DownloadUrl, releasePackage.Asset, githubRequest)).Success)
             {
                 packagePath = GetPlannedUpdatePackagePath(releasePackage.PackageName);
             }
@@ -1307,46 +1306,31 @@ public partial class VersionUpdateDialogViewModel : Screen
     }
 
     /// <summary>
-    /// 从 GitHub 或 MAA API 解析当前渠道完整包的下载信息（不执行下载）。
+    /// 从 fork GitHub Releases 解析当前渠道完整包的下载信息（不执行下载）。
     /// </summary>
-    /// <param name="request">本次 GitHub 凭据快照；为空时使用 MAA API。</param>
+    /// <param name="request">本次 GitHub 凭据快照；为空时使用公开的 Releases API。</param>
     /// <returns>解析结果；解析失败时返回 null。</returns>
     private static async Task<ReleaseRepairPackage?> ResolveReleaseRepairPackageAsync(UpdateCredentialRequest? request)
     {
         var cancellationToken = request?.CancellationToken ?? default;
         try
         {
-            string versionType = GetUpdateChannel();
-
-            JObject? release;
-            string? latestVersion;
-            if (request is { } check)
+            var (release, ret) = await GetForkReleaseAsync(request).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (release is null && request.HasValue && ret != CheckUpdateRetT.NoNeedToUpdate)
             {
-                (release, _) = await GitHubUpdateHelper.GetLatestReleaseAsync(check, versionType).ConfigureAwait(false);
+                request = null;
+                (release, _) = await GetForkReleaseAsync(null).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                latestVersion = release?["tag_name"]?.ToString();
-                if (release is null)
-                {
-                    request = null;
-                    _logger.Warning("GitHub repair metadata unavailable, falling back to Maa API");
-                    var (_, json) = await Instances.MaaApiService.RequestMaaApiWithCache($"version/{versionType}.json", false).ConfigureAwait(false);
-                    release = json?["details"] as JObject;
-                    latestVersion = json?["version"]?.ToString();
-                }
-            }
-            else
-            {
-                var (_, json) = await Instances.MaaApiService.RequestMaaApiWithCache($"version/{versionType}.json", false).ConfigureAwait(false);
-                release = json?["details"] as JObject;
-                latestVersion = json?["version"]?.ToString();
             }
 
+            string? latestVersion = release?["tag_name"]?.ToString();
             if (release?["assets"] is not JArray assets)
             {
                 return null;
             }
 
-            // 与 GetVersionDetailsByMaaApi 一致，只认 MAA-<版本>-win-<架构>.zip 命名，
+            // 与 ReadReleaseDetails 一致，只认 MAA-<版本>-win-<架构>.zip 命名，
             // 避免误选同样含 win 的 DebugSymbol 等组件资产
             if (string.IsNullOrEmpty(latestVersion))
             {
@@ -1480,7 +1464,7 @@ public partial class VersionUpdateDialogViewModel : Screen
         _githubUpdateRequest = source == UpdateSource.GitHub ? request : null;
         if (source == UpdateSource.GitHub && request is { } check)
         {
-            var (release, ret) = await GitHubUpdateHelper.GetLatestReleaseAsync(check, GetUpdateChannel());
+            var (release, ret) = await GetForkReleaseAsync(check);
             if (ret == CheckUpdateRetT.NoNeedToUpdate || source != settings.UpdateSource || revision != credential.Revision)
             {
                 return (CheckUpdateRetT.NoNeedToUpdate, null);
@@ -1491,8 +1475,8 @@ public partial class VersionUpdateDialogViewModel : Screen
                 return (ReadReleaseDetails(release, release["tag_name"]?.ToString()), AppUpdateSource.GitHub);
             }
 
-            _logger.Warning("GitHub update metadata unavailable, falling back to Maa API");
-            var fallbackRet = await CheckUpdateByMaaApi();
+            _logger.Warning("GitHub update metadata unavailable, falling back to public fork GitHub releases");
+            var fallbackRet = await CheckUpdateByForkGithubReleases();
             if (source != settings.UpdateSource || revision != credential.Revision)
             {
                 return (CheckUpdateRetT.NoNeedToUpdate, null);
@@ -1518,13 +1502,13 @@ public partial class VersionUpdateDialogViewModel : Screen
             }
             catch (Exception ex)
             {
-                _logger.Error(ex, "Failed to check update by MirrorChyan, rollback to maaApi");
+                _logger.Error(ex, "Failed to check update by MirrorChyan, falling back to public fork GitHub releases");
             }
         }
 
         try
         {
-            var ret = await CheckUpdateByMaaApi();
+            var ret = await CheckUpdateByForkGithubReleases();
             if (source != settings.UpdateSource || revision != credential.Revision)
             {
                 return (CheckUpdateRetT.NoNeedToUpdate, null);
@@ -1534,79 +1518,66 @@ public partial class VersionUpdateDialogViewModel : Screen
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "Failed to check update by Maa API.");
+            _logger.Error(ex, "Failed to check update using public fork GitHub releases.");
             return (CheckUpdateRetT.FailedToGetInfo, AppUpdateSource.MaaApi);
         }
     }
 
-    private const string ForkReleasesApi = "https://api.github.com/repos/VisoTC/MaaAssistantArknights/releases";
-
-    private Task<CheckUpdateRetT> CheckUpdateByMaaApi() => CheckUpdateByForkGithubReleases();
-
     private async Task<CheckUpdateRetT> CheckUpdateByForkGithubReleases()
     {
-        var body = await Instances.HttpService.GetStringAsync(new Uri(ForkReleasesApi), new Dictionary<string, string>
-        {
-            ["Accept"] = "application/vnd.github+json",
-            ["X-GitHub-Api-Version"] = "2022-11-28",
-        });
+        var (release, ret) = await GetForkReleaseAsync(null);
+        return release is null ? ret : ReadReleaseDetails(release, release["tag_name"]?.ToString());
+    }
 
-        if (string.IsNullOrWhiteSpace(body))
+    private static async Task<(JObject? Release, CheckUpdateRetT Ret)> GetForkReleaseAsync(UpdateCredentialRequest? request)
+    {
+        JArray? releases;
+        if (request is { } check)
         {
-            _logger.Error("Failed to get update info from fork GitHub releases.");
-            return CheckUpdateRetT.FailedToGetInfo;
-        }
-
-        var releases = JsonConvert.DeserializeObject<JArray>(body);
-        if (releases == null)
-        {
-            return CheckUpdateRetT.FailedToGetInfo;
-        }
-
-        JObject? json = null;
-        foreach (var release in releases.OfType<JObject>())
-        {
-            if (release["draft"]?.ToObject<bool>() == true)
+            var (data, ret) = await GitHubUpdateHelper.GetForkReleasesAsync(check).ConfigureAwait(false);
+            if (ret != CheckUpdateRetT.OK)
             {
-                continue;
+                return (null, ret);
             }
 
-            string? tag = release["tag_name"]?.ToString();
-            if (string.IsNullOrWhiteSpace(tag))
-            {
-                continue;
-            }
-
-            bool prerelease = release["prerelease"]?.ToObject<bool>() == true;
-            bool matchesChannel = SettingsViewModel.VersionUpdateSettings.VersionType switch {
-                VersionUpdateSettingsUserControlModel.UpdateVersionType.Beta => prerelease && IsBetaVersion(tag),
-                VersionUpdateSettingsUserControlModel.UpdateVersionType.Nightly => prerelease && SemVersion.TryParse(tag, SemVersionStyles.AllowLowerV, out var semVersion) && IsNightlyVersion(semVersion),
-                _ => !prerelease && IsStdVersion(tag),
-            };
-
-            if (matchesChannel)
-            {
-                json = release;
-                break;
-            }
+            releases = data;
         }
-
-        if (json is null)
+        else
         {
-            _logger.Error("Failed to find a matching release from fork GitHub releases.");
-            return CheckUpdateRetT.FailedToGetInfo;
+            var body = await Instances.HttpService.GetStringAsync(new Uri(GitHubUpdateHelper.ForkReleasesApi), new Dictionary<string, string>
+            {
+                ["Accept"] = "application/vnd.github+json",
+                ["X-GitHub-Api-Version"] = "2022-11-28",
+            }).ConfigureAwait(false);
+            releases = string.IsNullOrWhiteSpace(body) ? null : JArray.Parse(body);
         }
 
-        var latestVersion = json["tag_name"]?.ToString();
-
-        latestVersion ??= string.Empty;
-
-        if (!NeedToUpdate(latestVersion))
+        var channel = GetUpdateChannel();
+        if (releases is not null)
         {
-            return CheckUpdateRetT.AlreadyLatest;
+            foreach (var release in releases.OfType<JObject>())
+            {
+                if (release.Value<bool>("draft") ||
+                    !SemVersion.TryParse(release.Value<string>("tag_name"), SemVersionStyles.AllowLowerV, out var version))
+                {
+                    continue;
+                }
+
+                bool prerelease = release.Value<bool>("prerelease");
+                bool matchesChannel = channel switch {
+                    "beta" => prerelease && version.IsPrerelease && !IsNightlyVersion(version),
+                    "alpha" => prerelease && IsNightlyVersion(version),
+                    _ => !prerelease && !version.IsPrerelease,
+                };
+                if (matchesChannel)
+                {
+                    return (release, CheckUpdateRetT.OK);
+                }
+            }
         }
 
-        return ReadReleaseDetails(json, json["tag_name"]?.ToString());
+        _logger.Warning("No matching release from fork GitHub releases.");
+        return (null, CheckUpdateRetT.FailedToGetInfo);
     }
 
     private UpdateCredentialRequest? _githubUpdateRequest;
@@ -1856,7 +1827,7 @@ public partial class VersionUpdateDialogViewModel : Screen
             return await GitHubUpdateHelper.ResolveAssetApiUrlAsync(asset, check).ConfigureAwait(false);
         }
 
-        return asset["browser_download_url"]?.ToString();
+        return GitHubUpdateHelper.GetBrowserDownloadUrl(asset);
     }
 
     private static async Task<HttpDownloadResult> DownloadFromMirrorChyan(string url, string filename, CancellationToken cancellationToken = default)
