@@ -1,684 +1,391 @@
 #include "ArpsCapture.h"
 
-#include <algorithm>
-#include <chrono>
-#include <utility>
+#include <array>
+#include <format>
+#include <fstream>
 
-#ifdef _MSC_VER
-#pragma warning(push, 0)
-#endif
-#include <boost/asio/ip/tcp.hpp>
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
+#include <boost/uuid/detail/sha1.hpp>
 
 #include "Utils/Logger.hpp"
-#include "Utils/Platform.hpp"
 #include "Utils/StringMisc.hpp"
 
-using namespace asst;
-using std::chrono::duration_cast;
-using std::chrono::milliseconds;
-using std::chrono::steady_clock;
-namespace asio = boost::asio;
-using tcp = asio::ip::tcp;
-
-namespace
+asst::ArpsCapture::~ArpsCapture()
 {
-bool has_protocol_version(const arps::ArpsReadResult& result)
-{
-    return result.protocol_major != 0 || result.protocol_minor != 0;
+    uninit();
 }
 
-bool is_protocol_supported(const arps::ArpsReadResult& result, const char* packet_name)
-{
-    if (result.protocol_major == arps::kProtocolMajor && result.protocol_minor >= arps::kProtocolMinor) {
-        return true;
-    }
-
-    Log.error(
-        "ArpsCapture: unsupported ARPS protocol in",
-        packet_name,
-        "remote",
-        result.protocol_major,
-        ".",
-        result.protocol_minor,
-        "required",
-        arps::kProtocolMajor,
-        ".",
-        arps::kProtocolMinor,
-        "or newer");
-    return false;
-}
-}
-
-bool ArpsCapture::init(
-    const std::string& adb_path,
-    const std::string& serial,
-    const std::filesystem::path& apk_local_path,
-    const Config& cfg,
+bool asst::ArpsCapture::init(
+    const std::filesystem::path& apk_path,
+    Commands commands,
+    Config config,
     PlatformIO* platform_io)
 {
     LogTraceFunction;
+
     uninit();
-
     if (!platform_io) {
-        Log.error("ArpsCapture: platform_io is null");
-        return false;
-    }
-    if (!std::filesystem::exists(apk_local_path)) {
-        Log.error("ArpsCapture: device APK not found", utils::path_to_utf8_string(apk_local_path));
+        LogError << __FUNCTION__ << "| platform_io is null";
         return false;
     }
 
-    adb_path_ = adb_path;
-    serial_ = serial;
-    apk_local_path_ = apk_local_path;
-    cfg_ = cfg;
-    platform_io_ = platform_io;
-
-    if (!push_apk()) {
-        adb_path_.clear();
-        serial_.clear();
-        apk_local_path_.clear();
-        platform_io_ = nullptr;
+    m_commands = std::move(commands);
+    m_config = std::move(config);
+    m_platform_io = platform_io;
+    if (!device_apk_matches(apk_path) && !run_command(m_commands.push, 60'000)) {
+        LogError << __FUNCTION__ << "| failed to push device apk";
+        m_platform_io = nullptr;
         return false;
     }
 
-    prepared_ = true;
-    start_idle_release_thread();
+    m_stopping = false;
+    m_idle_thread = std::thread(&ArpsCapture::idle_proc, this);
+    m_inited = true;
     return true;
 }
 
-void ArpsCapture::uninit()
+bool asst::ArpsCapture::device_apk_matches(const std::filesystem::path& apk_path) const
 {
-    stop_idle_release_thread();
-    prepared_ = false;
-
-    std::lock_guard lock(screencap_mutex_);
-    close_session_locked("host_uninit");
-
-    adb_path_.clear();
-    serial_.clear();
-    apk_local_path_.clear();
-    platform_io_ = nullptr;
-}
-
-bool ArpsCapture::ensure_session_locked()
-{
-    if (!prepared_.load()) {
+    std::ifstream file(apk_path, std::ios::binary);
+    if (!file || m_commands.hash.empty()) {
         return false;
     }
-    if (session_active_) {
-        return true;
+
+    boost::uuids::detail::sha1 hash;
+    std::array<char, 8192> buffer;
+    while (file.read(buffer.data(), buffer.size()) || file.gcount() > 0) {
+        hash.process_bytes(buffer.data(), static_cast<size_t>(file.gcount()));
+    }
+    if (file.bad() || !file.eof()) {
+        return false;
+    }
+    boost::uuids::detail::sha1::digest_type digest;
+    hash.get_digest(digest);
+    std::string local_hash;
+    for (auto part : digest) {
+        local_hash += std::format("{:0{}x}", part, sizeof(part) * 2);
     }
 
-    for (int retry = 0; retry < 2; ++retry) {
-        if (retry > 0 && !push_apk()) {
-            return false;
-        }
-
-        port_ = pick_free_port();
-        if (port_ == 0) {
-            Log.error("ArpsCapture: failed to find a free port");
-            return false;
-        }
-        Log.info("ArpsCapture: using port", port_);
-
-        receiver_ = std::make_unique<arps::ArpsReceiver>();
-        std::string error;
-        if (!receiver_->Listen(kListenHost, port_, &error)) {
-            Log.error("ArpsCapture: listen failed:", error);
-            close_session_locked("listen_failed");
-        }
-        else if (reverse_port() && start_client() && accept_hello()) {
-            last_screencap_time_ = steady_clock::now();
-            session_active_ = true;
-            capture_started_ = false;
-            idle_power_released_ = false;
-            idle_release_cv_.notify_all();
-            return true;
-        }
-        else {
-            close_session_locked("start_failed");
-        }
-    }
-
-    return false;
+    std::string output;
+    std::string socket_output;
+    const auto status =
+        m_platform_io
+            ->call_command(m_commands.hash, false, output, socket_output, 5000, std::chrono::steady_clock::now());
+    return status && *status == 0 && output.substr(0, output.find_first_of(" \t\r\n")) == local_hash;
 }
 
-void ArpsCapture::close_session_locked(const std::string& reason)
-{
-    if (session_active_ || receiver_ || client_handle_ || port_ != 0) {
-        Log.info("ArpsCapture: closing session:", reason);
-    }
-    if (receiver_) {
-        if (receiver_->client_socket() != arps::kInvalidArpsSocket) {
-            std::string error;
-            if (!receiver_->SendStop(reason, &error)) {
-                Log.warn("ArpsCapture: send STOP failed:", error);
-            }
-        }
-        receiver_->Close();
-        receiver_.reset();
-    }
-    if (client_handle_) {
-        client_handle_.reset();
-    }
-    if (port_ != 0 && platform_io_) {
-        std::string cmd = adb_path_ + " -s " + serial_
-                          + " reverse --remove tcp:" + std::to_string(port_);
-        run_cmd(cmd, 5'000);
-    }
-
-    port_ = 0;
-    session_active_ = false;
-    capture_started_ = false;
-    idle_power_released_ = false;
-}
-
-void ArpsCapture::start_idle_release_thread()
-{
-    std::lock_guard lock(screencap_mutex_);
-    idle_release_thread_stop_ = false;
-    if (!idle_release_thread_.joinable()) {
-        idle_release_thread_ = std::thread(&ArpsCapture::idle_release_proc, this);
-    }
-}
-
-void ArpsCapture::stop_idle_release_thread()
+void asst::ArpsCapture::uninit()
 {
     {
-        std::lock_guard lock(screencap_mutex_);
-        idle_release_thread_stop_ = true;
+        std::lock_guard lock(m_mutex);
+        m_stopping = true;
     }
-    idle_release_cv_.notify_all();
+    m_idle_cv.notify_all();
+    if (m_idle_thread.joinable()) {
+        m_idle_thread.join();
+    }
 
-    if (idle_release_thread_.joinable()) {
-        idle_release_thread_.join();
-    }
+    std::lock_guard lock(m_mutex);
+    close_session("host_uninit");
+    m_inited = false;
+    m_platform_io = nullptr;
 }
 
-void ArpsCapture::idle_release_proc()
+std::optional<cv::Mat> asst::ArpsCapture::screencap()
 {
-    std::unique_lock lock(screencap_mutex_);
-    while (!idle_release_thread_stop_) {
-        if (!prepared_.load() || !session_active_ || !capture_started_ || idle_power_released_ || !cfg_.keep_screen_on) {
-            idle_release_cv_.wait(lock, [&] {
-                return idle_release_thread_stop_
-                       || (prepared_.load() && session_active_ && capture_started_ && !idle_power_released_
-                           && cfg_.keep_screen_on);
-            });
-            continue;
-        }
+    std::lock_guard lock(m_mutex);
 
-        const auto idle_time = steady_clock::now() - last_screencap_time_;
-        if (idle_time < milliseconds(kIdleReleaseScreenMs)) {
-            idle_release_cv_.wait_for(lock, milliseconds(kIdleReleaseScreenMs) - idle_time);
-            continue;
-        }
-
-        if (send_power_control_locked("screencap_idle", false, std::nullopt)) {
-            idle_power_released_ = true;
-            Log.info("ArpsCapture: idle power released");
-        }
-        else {
-            close_session_locked("idle_power_release_failed");
-        }
-    }
-}
-
-bool ArpsCapture::warmup()
-{
-    std::lock_guard lock(screencap_mutex_);
-    if (!ensure_session_locked()) {
-        return false;
-    }
-    if (!ensure_capture_started_locked()) {
-        close_session_locked("warmup_failed");
-        return false;
-    }
-    if (!ensure_runtime_power_locked()) {
-        close_session_locked("warmup_power_failed");
-        return false;
-    }
-    return true;
-}
-
-std::optional<cv::Mat> ArpsCapture::screencap()
-{
-    std::lock_guard lock(screencap_mutex_);
-
-    for (int retry = 0; retry < 2; ++retry) {
-        if (!ensure_session_locked() || !receiver_) {
+    // 会话中途失效（设备端被杀、连接断开）时重建一次；建立会话本身失败则本次连接不再使用 ARPS
+    for (int attempt = 0; attempt < 2 && m_inited; ++attempt) {
+        if (!m_receiver && !open_session()) {
+            LogError << __FUNCTION__ << "| failed to open session, ARPS is disabled for this connection";
+            m_inited = false;
             return std::nullopt;
         }
-        if (!ensure_capture_started_locked()) {
-            close_session_locked("start_failed");
+        if (m_idle && !resume_power()) {
+            close_session("resume_power_failed");
             continue;
         }
-        if (!ensure_runtime_power_locked()) {
-            close_session_locked("power_resume_failed");
-            continue;
+        if (auto image = request_frame()) {
+            m_last_capture = std::chrono::steady_clock::now();
+            m_idle_cv.notify_all();
+            return image;
         }
-
-        last_screencap_time_ = steady_clock::now();
-        idle_release_cv_.notify_all();
-
-        std::string error;
-        if (!receiver_->RequestFrame(&error)) {
-            Log.warn("ArpsCapture: request frame failed:", error);
-            close_session_locked("request_frame_failed");
-            continue;
-        }
-
-        auto frame = read_frame();
-        if (!frame) {
-            Log.warn("ArpsCapture: requested frame failed");
-            close_session_locked("read_frame_failed");
-            continue;
-        }
-
-        last_screencap_time_ = steady_clock::now();
-        idle_release_cv_.notify_all();
-        return frame;
+        close_session("request_frame_failed");
     }
-
     return std::nullopt;
 }
 
-std::uint16_t ArpsCapture::pick_free_port()
+bool asst::ArpsCapture::open_session()
 {
-    try {
-        asio::io_context ioc;
-        tcp::acceptor acceptor(ioc);
-        tcp::endpoint ep(asio::ip::address_v4::loopback(), 0);
-        acceptor.open(ep.protocol());
-        acceptor.set_option(asio::socket_base::reuse_address(true));
-        acceptor.bind(ep);
-        std::uint16_t port = acceptor.local_endpoint().port();
-        acceptor.close();
-        return port;
-    }
-    catch (const std::exception& e) {
-        Log.error("ArpsCapture::pick_free_port:", e.what());
-        return 0;
-    }
-}
-
-bool ArpsCapture::run_cmd(const std::string& cmd, int64_t timeout_ms)
-{
-    std::string dummy_out;
-    return run_cmd_out(cmd, dummy_out, timeout_ms);
-}
-
-bool ArpsCapture::run_cmd_out(const std::string& cmd, std::string& out, int64_t timeout_ms)
-{
-    if (!platform_io_) {
-        return false;
-    }
-
-    std::string sock_data;
-    auto start = steady_clock::now();
-    auto result = platform_io_->call_command(cmd, false, out, sock_data, timeout_ms, start);
-    if (!result) {
-        Log.warn("ArpsCapture: command failed:", cmd);
-        return false;
-    }
-    return result.value() == 0;
-}
-
-bool ArpsCapture::push_apk()
-{
-    std::string local = utils::path_to_utf8_string(apk_local_path_);
-    std::string cmd = adb_path_ + " -s " + serial_
-                      + " push \"" + local + "\" " + kDeviceApkPath;
-    Log.info("ArpsCapture: pushing APK:", cmd);
-    return run_cmd(cmd, 60'000);
-}
-
-bool ArpsCapture::reverse_port()
-{
-    std::string cmd = adb_path_ + " -s " + serial_
-                      + " reverse tcp:" + std::to_string(port_)
-                      + " tcp:" + std::to_string(port_);
-    Log.info("ArpsCapture: setting up reverse:", cmd);
-    return run_cmd(cmd, 10'000);
-}
-
-bool ArpsCapture::start_client()
-{
-    std::string cmd = adb_path_ + " -s " + serial_
-                      + " shell \"CLASSPATH=" + kDeviceApkPath
-                      + " app_process / " + kMainClass
-                      + " --connect-host=127.0.0.1"
-                      + " --connect-port=" + std::to_string(port_)
-                      + " & ARPS_PID=$!; cat>/dev/null; kill $ARPS_PID 2>/dev/null\"";
-    Log.info("ArpsCapture: starting client:", cmd);
-    client_handle_ = platform_io_->interactive_shell(cmd);
-    if (!client_handle_) {
-        Log.error("ArpsCapture: interactive_shell returned null");
-        return false;
-    }
-    return true;
-}
-
-bool ArpsCapture::accept_hello()
-{
-    if (!receiver_) {
-        return false;
-    }
+    LogTraceFunction;
 
     std::string error;
-    if (!receiver_->AcceptOnce(kAcceptTimeoutMs, &error)) {
-        Log.error("ArpsCapture: accept failed:", error);
+    auto receiver = std::make_unique<arps::ArpsReceiver>();
+    if (!receiver->Listen("127.0.0.1", 0, &error)) {
+        LogError << __FUNCTION__ << "| listen failed:" << error;
+        return false;
+    }
+    m_port = receiver->listen_port();
+    m_token = arps::GenerateSessionToken();
+    receiver->SetExpectedSessionToken(m_token);
+    m_receiver = std::move(receiver);
+
+    if (!run_command(session_command(m_commands.reverse), 10'000)) {
+        close_session("reverse_failed");
+        return false;
+    }
+    // 设备端在 shell 的 stdin 关闭后被 kill，m_device_process 析构即结束设备端
+    m_device_process = m_platform_io->interactive_shell(session_command(m_commands.call));
+    if (!m_device_process) {
+        LogError << __FUNCTION__ << "| failed to start device process";
+        close_session("start_device_failed");
+        return false;
+    }
+    if (!m_receiver->AcceptOnce(kAcceptTimeoutMs, &error)) {
+        LogError << __FUNCTION__ << "| accept failed:" << error;
+        close_session("accept_failed");
         return false;
     }
 
-    auto hello = receiver_->ReadNext(kReadTimeoutMs);
-    if (has_protocol_version(hello) && !is_protocol_supported(hello, "HELLO")) {
+    const auto hello = m_receiver->ReadNext(kReplyTimeoutMs);
+    if (hello.status != arps::ArpsReadStatus::Hello || !check_protocol(hello)) {
+        LogError << __FUNCTION__ << "| invalid HELLO, status:" << static_cast<int>(hello.status) << hello.message;
+        close_session("hello_failed");
         return false;
     }
-    if (hello.status != arps::ArpsReadStatus::Hello) {
-        Log.error(
-            "ArpsCapture: expected HELLO, status:",
-            static_cast<int>(hello.status),
-            "message:",
-            hello.message,
-            "protocol:",
-            hello.protocol_major,
-            ".",
-            hello.protocol_minor);
-        return false;
-    }
-    if (!is_protocol_supported(hello, "HELLO")) {
-        return false;
-    }
-    Log.info(
-        "ArpsCapture: HELLO protocol:",
-        hello.protocol_major,
-        ".",
-        hello.protocol_minor,
-        "json:",
-        hello.json);
-    return true;
-}
-
-bool ArpsCapture::ensure_capture_started_locked()
-{
-    if (capture_started_) {
-        return true;
-    }
-    if (!receiver_ || !session_active_) {
-        return false;
-    }
+    LogInfo << __FUNCTION__ << "| HELLO:" << hello.json;
 
     arps::ArpsStartOptions options;
-    options.display_id = cfg_.display_id;
-    options.compression = cfg_.compression;
-    options.max_fps = static_cast<std::uint32_t>(std::clamp(cfg_.max_fps, 0, 240));
-    options.max_packet_len = cfg_.max_packet_len;
-    options.power_on_if_screen_off = cfg_.power_on_if_screen_off;
-    options.turn_screen_off = cfg_.turn_screen_off;
-    options.keep_screen_on = cfg_.keep_screen_on;
-    options.capture_mode = cfg_.capture_mode;
-    options.exit_power_mode = cfg_.exit_power_mode;
+    options.display_id = m_config.display_id;
+    options.compression = m_config.compression;
+    options.max_packet_len = m_config.max_packet_len;
+    options.power_on_if_screen_off = m_config.power_on_if_screen_off;
+    options.keep_screen_on = m_config.keep_screen_on;
+    options.capture_mode = m_config.capture_mode;
+    options.exit_power_mode = m_config.exit_power_mode;
     options.stream_mode = "pull";
+    if (!m_receiver->SendStart(options, &error)) {
+        LogError << __FUNCTION__ << "| send START failed:" << error;
+        close_session("start_failed");
+        return false;
+    }
 
-    std::string error;
-    if (!receiver_->SendStart(options, &error)) {
-        Log.error("ArpsCapture: send START failed:", error);
+    // READY 在设备端完成首帧预热后才返回，首次采集可能接近 1 秒
+    const auto ready = m_receiver->ReadNext(kReadyTimeoutMs);
+    if (ready.status != arps::ArpsReadStatus::Ready || !check_protocol(ready)) {
+        LogError << __FUNCTION__ << "| invalid READY, status:" << static_cast<int>(ready.status) << ready.message
+                 << ready.json;
+        close_session("ready_failed");
         return false;
     }
-    Log.info("ArpsCapture: START:", options.ToJson());
+    LogInfo << __FUNCTION__ << "| READY:" << ready.json;
 
-    auto ready = receiver_->ReadNext(kReadTimeoutMs);
-    if (has_protocol_version(ready) && !is_protocol_supported(ready, "READY")) {
-        return false;
-    }
-    if (ready.status != arps::ArpsReadStatus::Ready) {
-        Log.error(
-            "ArpsCapture: expected READY, status:",
-            static_cast<int>(ready.status),
-            "message:",
-            ready.message,
-            "protocol:",
-            ready.protocol_major,
-            ".",
-            ready.protocol_minor,
-            "json:",
-            ready.json);
-        return false;
-    }
-    if (!is_protocol_supported(ready, "READY")) {
-        return false;
-    }
-    Log.info(
-        "ArpsCapture: READY protocol:",
-        ready.protocol_major,
-        ".",
-        ready.protocol_minor,
-        "json:",
-        ready.json);
-    capture_started_ = true;
-    last_screencap_time_ = steady_clock::now();
-    idle_release_cv_.notify_all();
+    m_last_capture = std::chrono::steady_clock::now();
+    m_idle = false;
+    m_idle_cv.notify_all();
     return true;
 }
 
-bool ArpsCapture::ensure_runtime_power_locked()
+void asst::ArpsCapture::close_session(const std::string& reason)
 {
-    if (!idle_power_released_) {
+    if (!m_receiver) {
+        return;
+    }
+    LogInfo << __FUNCTION__ << "| reason:" << reason;
+
+    std::string error;
+    if (m_receiver->client_socket() != arps::kInvalidArpsSocket && !m_receiver->SendStop(reason, &error)) {
+        LogWarn << __FUNCTION__ << "| send STOP failed:" << error;
+    }
+    m_receiver->Close();
+    m_receiver.reset();
+    m_device_process.reset();
+    run_command(session_command(m_commands.remove_reverse), 5000);
+
+    m_port = 0;
+    m_token.clear();
+    m_idle = false;
+}
+
+bool asst::ArpsCapture::resume_power()
+{
+    m_idle = false;
+    if (!m_config.keep_screen_on && !m_config.power_on_if_screen_off) {
         return true;
     }
 
     std::optional<bool> keep_screen_on;
-    std::optional<bool> power_on_if_screen_off;
-    if (cfg_.keep_screen_on) {
+    if (m_config.keep_screen_on) {
         keep_screen_on = true;
     }
-    if (cfg_.power_on_if_screen_off) {
-        power_on_if_screen_off = true;
-    }
-    if (!keep_screen_on && !power_on_if_screen_off) {
-        idle_power_released_ = false;
-        return true;
-    }
-
-    if (!send_power_control_locked("screencap_resume", keep_screen_on, power_on_if_screen_off)) {
-        return false;
-    }
-    idle_power_released_ = false;
-    return true;
+    return send_power_control("screencap_resume", keep_screen_on, m_config.power_on_if_screen_off);
 }
 
-bool ArpsCapture::send_power_control_locked(
+bool asst::ArpsCapture::send_power_control(
     const std::string& reason,
     std::optional<bool> keep_screen_on,
-    std::optional<bool> power_on_if_screen_off)
+    bool power_on_if_screen_off)
 {
-    if (!receiver_ || !session_active_) {
-        return false;
-    }
-
     arps::ArpsPowerControlOptions options;
-    options.display_id = cfg_.display_id;
-    options.request_id = "maa-" + reason + "-" + std::to_string(++power_request_id_);
+    options.display_id = m_config.display_id;
+    options.request_id = reason + "-" + std::to_string(++m_request_seq);
     options.reason = reason;
     options.keep_screen_on = keep_screen_on;
-    options.power_on_if_screen_off = power_on_if_screen_off;
+    if (power_on_if_screen_off) {
+        options.power_on_if_screen_off = true;
+    }
 
     std::string error;
-    if (!receiver_->SendPowerControl(options, &error)) {
-        Log.warn("ArpsCapture: send POWER_CONTROL failed:", error);
+    if (!m_receiver->SendPowerControl(options, &error)) {
+        LogWarn << __FUNCTION__ << "| send POWER_CONTROL failed:" << error;
         return false;
     }
-    Log.info("ArpsCapture: POWER_CONTROL:", options.ToJson());
 
-    auto state = wait_power_state_locked(options.request_id, kReadTimeoutMs);
-    if (!state) {
+    const auto result = read_reply(arps::ArpsReadStatus::PowerState, options.request_id, kReplyTimeoutMs);
+    if (result.status != arps::ArpsReadStatus::PowerState) {
+        LogWarn << __FUNCTION__ << "| no POWER_STATE for" << options.request_id;
         return false;
     }
-    Log.info(
-        "ArpsCapture: POWER_STATE request_id:",
-        state->request_id,
-        "ok:",
-        state->ok,
-        "screen_on:",
-        state->screen_on,
-        "wake_lock:",
-        state->wake_lock_held_by_arps,
-        "display_power:",
-        state->display_power_override);
-    if (!state->ok) {
-        Log.warn("ArpsCapture: POWER_CONTROL rejected:", state->error);
+    const auto& state = result.power_state;
+    if (!state.ok) {
+        LogWarn << __FUNCTION__ << "| POWER_CONTROL rejected:" << state.error;
+        return false;
+    }
+    LogInfo << __FUNCTION__ << "| reason:" << reason << "screen_on:" << state.screen_on
+            << "wake_lock:" << state.wake_lock_held_by_arps;
+    return true;
+}
+
+std::optional<cv::Mat> asst::ArpsCapture::request_frame()
+{
+    const auto request_id = "frame-" + std::to_string(++m_request_seq);
+    std::string error;
+    if (!m_receiver->RequestFrame(request_id, &error)) {
+        LogWarn << __FUNCTION__ << "| send FRAME_REQUEST failed:" << error;
+        return std::nullopt;
+    }
+
+    const auto result = read_reply(arps::ArpsReadStatus::Frame, request_id, kReplyTimeoutMs);
+    if (result.status == arps::ArpsReadStatus::Frame) {
+        return to_bgr(result.frame);
+    }
+    return std::nullopt;
+}
+
+arps::ArpsReadResult
+    asst::ArpsCapture::read_reply(arps::ArpsReadStatus expected, const std::string& request_id, int timeout_ms)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            arps::ArpsReadResult timeout;
+            timeout.status = arps::ArpsReadStatus::Timeout;
+            return timeout;
+        }
+
+        auto result = m_receiver->ReadNext(static_cast<int>(remaining));
+        switch (result.status) {
+        case arps::ArpsReadStatus::Frame:
+            if (expected == arps::ArpsReadStatus::Frame && result.frame.request_id == request_id) {
+                return result;
+            }
+            LogInfo << __FUNCTION__ << "| drop stale FRAME:" << result.frame.request_id;
+            break;
+        case arps::ArpsReadStatus::PowerState:
+            if (expected == arps::ArpsReadStatus::PowerState && result.power_state.request_id == request_id) {
+                return result;
+            }
+            LogInfo << __FUNCTION__ << "| drop stale POWER_STATE:" << result.power_state.request_id;
+            break;
+        case arps::ArpsReadStatus::Hello:
+        case arps::ArpsReadStatus::Ready:
+            LogWarn << __FUNCTION__ << "| unexpected packet:" << result.json;
+            break;
+        case arps::ArpsReadStatus::Timeout:
+            return result;
+        default:
+            LogWarn << __FUNCTION__ << "| read failed, status:" << static_cast<int>(result.status) << result.message
+                    << result.json;
+            return result;
+        }
+    }
+}
+
+bool asst::ArpsCapture::run_command(const std::string& cmd, int64_t timeout_ms)
+{
+    if (!m_platform_io) {
+        return false;
+    }
+
+    std::string pipe_data;
+    std::string sock_data;
+    const auto ret =
+        m_platform_io->call_command(cmd, false, pipe_data, sock_data, timeout_ms, std::chrono::steady_clock::now());
+    if (!ret || *ret != 0) {
+        LogWarn << __FUNCTION__ << "| command failed:" << cmd << "output:" << pipe_data;
         return false;
     }
     return true;
 }
 
-std::optional<arps::ArpsPowerState> ArpsCapture::wait_power_state_locked(const std::string& request_id, int timeout_ms)
+std::string asst::ArpsCapture::session_command(const std::string& cmd) const
 {
-    if (!receiver_) {
-        return std::nullopt;
-    }
-
-    const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
-    while (prepared_.load() && session_active_) {
-        const auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
-        if (remaining <= 0) {
-            Log.warn("ArpsCapture: wait POWER_STATE timeout:", request_id);
-            return std::nullopt;
-        }
-
-        auto result = receiver_->ReadNext(static_cast<int>(remaining));
-        if (has_protocol_version(result) && !is_protocol_supported(result, "POWER_STATE")) {
-            return std::nullopt;
-        }
-        switch (result.status) {
-        case arps::ArpsReadStatus::PowerState:
-            if (result.power_state.request_id == request_id) {
-                return result.power_state;
-            }
-            Log.info(
-                "ArpsCapture: ignoring POWER_STATE for request_id:",
-                result.power_state.request_id,
-                "while waiting:",
-                request_id);
-            break;
-        case arps::ArpsReadStatus::Frame:
-            Log.warn("ArpsCapture: dropping unexpected FRAME while waiting POWER_STATE");
-            break;
-        case arps::ArpsReadStatus::Hello:
-            Log.info("ArpsCapture: received unexpected HELLO while waiting POWER_STATE");
-            break;
-        case arps::ArpsReadStatus::Ready:
-            Log.info("ArpsCapture: received unexpected READY while waiting POWER_STATE:", result.json);
-            break;
-        case arps::ArpsReadStatus::Timeout:
-            Log.warn("ArpsCapture: wait POWER_STATE timeout:", request_id);
-            return std::nullopt;
-        case arps::ArpsReadStatus::Error:
-            Log.warn("ArpsCapture: device error while waiting POWER_STATE:", result.json);
-            return std::nullopt;
-        case arps::ArpsReadStatus::Stop:
-            Log.warn("ArpsCapture: device stopped while waiting POWER_STATE:", result.json);
-            return std::nullopt;
-        case arps::ArpsReadStatus::Closed:
-            Log.warn("ArpsCapture: socket closed while waiting POWER_STATE:", result.message);
-            return std::nullopt;
-        case arps::ArpsReadStatus::ProtocolError:
-            Log.warn("ArpsCapture: protocol error while waiting POWER_STATE:", result.message);
-            return std::nullopt;
-        default:
-            return std::nullopt;
-        }
-    }
-    return std::nullopt;
+    return utils::string_replace_all(
+        cmd,
+        {
+            { "[ArpsPort]", std::to_string(m_port) },
+            { "[ArpsToken]", m_token },
+        });
 }
 
-std::optional<cv::Mat> ArpsCapture::read_frame()
+void asst::ArpsCapture::idle_proc()
 {
-    if (!receiver_) {
-        return std::nullopt;
-    }
+    std::unique_lock lock(m_mutex);
+    while (!m_stopping) {
+        if (!m_receiver || m_idle) {
+            m_idle_cv.wait(lock);
+            continue;
+        }
+        const auto idle_at = m_last_capture + kIdleDuration;
+        if (std::chrono::steady_clock::now() < idle_at) {
+            m_idle_cv.wait_until(lock, idle_at);
+            continue;
+        }
 
-    while (prepared_.load() && session_active_) {
-        auto result = receiver_->ReadNext(kReadTimeoutMs);
-        switch (result.status) {
-        case arps::ArpsReadStatus::Frame: {
-            auto image = frame_to_bgr(result.frame);
-            if (!image) {
-                return std::nullopt;
-            }
-            return image;
-        }
-        case arps::ArpsReadStatus::Hello:
-            Log.info("ArpsCapture: received unexpected HELLO packet while reading frame");
-            break;
-        case arps::ArpsReadStatus::Ready:
-            Log.info("ArpsCapture: received unexpected READY packet while reading frame:", result.json);
-            break;
-        case arps::ArpsReadStatus::PowerState:
-            Log.info(
-                "ArpsCapture: received POWER_STATE while reading frame:",
-                result.power_state.request_id,
-                "ok:",
-                result.power_state.ok);
-            break;
-        case arps::ArpsReadStatus::Timeout:
-            Log.warn("ArpsCapture: read frame timeout");
-            return std::nullopt;
-        case arps::ArpsReadStatus::Error:
-            Log.warn("ArpsCapture: device error:", result.json);
-            return std::nullopt;
-        case arps::ArpsReadStatus::Stop:
-            Log.warn("ArpsCapture: device stopped:", result.json);
-            return std::nullopt;
-        case arps::ArpsReadStatus::Closed:
-            Log.warn("ArpsCapture: socket closed:", result.message);
-            return std::nullopt;
-        case arps::ArpsReadStatus::ProtocolError:
-            Log.warn("ArpsCapture: protocol error:", result.message);
-            return std::nullopt;
-        default:
-            return std::nullopt;
+        // 任务间隙释放 wake lock，避免实体机屏幕一直常亮；下次截图前由 resume_power 恢复
+        m_idle = true;
+        if (m_config.keep_screen_on && !send_power_control("screencap_idle", false, false)) {
+            close_session("idle_release_failed");
         }
     }
-    return std::nullopt;
 }
 
-std::optional<cv::Mat> ArpsCapture::frame_to_bgr(const arps::ArpsFrame& frame)
+bool asst::ArpsCapture::check_protocol(const arps::ArpsReadResult& result)
+{
+    if (result.protocol_major == arps::kProtocolMajor && result.protocol_minor >= arps::kProtocolMinor) {
+        return true;
+    }
+    LogError << __FUNCTION__ << "| unsupported protocol" << result.protocol_major << "." << result.protocol_minor
+             << ", required" << arps::kProtocolMajor << "." << arps::kProtocolMinor << "or newer";
+    return false;
+}
+
+std::optional<cv::Mat> asst::ArpsCapture::to_bgr(const arps::ArpsFrame& frame)
 {
     const auto width = static_cast<int>(frame.meta.width);
     const auto height = static_cast<int>(frame.meta.height);
     const auto row_bytes = static_cast<size_t>(frame.meta.row_bytes);
-    const size_t min_row_bytes = static_cast<size_t>(width) * 4;
-
-    if (!frame.argb8888 || width <= 0 || height <= 0 || row_bytes < min_row_bytes) {
-        Log.error("ArpsCapture: invalid frame metadata");
-        return std::nullopt;
-    }
-    if (frame.argb8888_len < row_bytes * static_cast<size_t>(height)) {
-        Log.error("ArpsCapture: frame buffer too small");
+    if (!frame.argb8888 || width <= 0 || height <= 0 || row_bytes < static_cast<size_t>(width) * 4 ||
+        frame.argb8888_len < row_bytes * static_cast<size_t>(height)) {
+        LogError << __FUNCTION__ << "| invalid frame" << width << "x" << height << "row_bytes:" << row_bytes;
         return std::nullopt;
     }
 
+    // ARPS 像素按 R, G, B, A 字节序排列
     cv::Mat rgba(height, width, CV_8UC4, const_cast<std::uint8_t*>(frame.argb8888), row_bytes);
     cv::Mat bgr;
     cv::cvtColor(rgba, bgr, cv::COLOR_RGBA2BGR);
-    Log.trace(
-        "ArpsCapture: frame",
-        frame.meta.frame_no,
-        width,
-        "x",
-        height,
-        "row_bytes",
-        frame.meta.row_bytes,
-        "read",
-        frame.packet_read_ms,
-        "ms decode",
-        frame.decode_ms,
-        "ms");
     return bgr;
 }

@@ -359,14 +359,15 @@
     <system:String x:Key="Announcement.NotFinishedConfirm2">そう、あなたですね、まだ押す</system:String>
     <system:String x:Key="Announcement.NotFinishedConfirm3">まだ押す</system:String>
     <system:String x:Key="Announcement.Title">アナウンス</system:String>
-    <system:String x:Key="ArpsCaptureMode">キャプチャモード</system:String>
-    <system:String x:Key="ArpsCompression">ARPS 圧縮</system:String>
-    <system:String x:Key="ArpsExitPowerMode">終了時の電源モード</system:String>
+    <system:String x:Key="ArpsExitPowerMode">切断後の画面状態</system:String>
+    <system:String x:Key="ArpsExitPowerModeKeepOn">点灯したまま</system:String>
+    <system:String x:Key="ArpsExitPowerModeRestorePrevious">接続前の状態に戻す</system:String>
+    <system:String x:Key="ArpsExitPowerModeTurnOff">消灯</system:String>
     <system:String x:Key="ArpsKeepScreenOn">画面を常に点灯</system:String>
-    <system:String x:Key="ArpsMaxFps">最大 FPS</system:String>
-    <system:String x:Key="ArpsNotEnabledMessage">ARPS スクリーンショットバックエンドが有効ではありません。関連設定を確認してください</system:String>
+    <system:String x:Key="ArpsNotEnabledMessage">ARPS スクリーンショットバックエンドが有効になっていません。Android 12 以降の実機であること、USB デバッグ接続を確認してください</system:String>
     <system:String x:Key="ArpsPowerOnIfScreenOff">画面消灯時に点灯</system:String>
-    <system:String x:Key="ArpsTurnScreenOff">ストリーム開始後に物理画面を消灯</system:String>
+    <system:String x:Key="ArpsTip" xml:space="preserve">Android 12 以降の実機向けです。
+USB デバッグでの接続を推奨します。</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.Failed">AttachWindow の接続に失敗しました。スクリーンキャプチャ/入力方法の設定を確認してください</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.Found">ウィンドウ "{0}" が見つかりました</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.MultipleFound">{0} 個の "{1}" ウィンドウが見つかりました。最初のものを使用します</system:String>

@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -11,101 +11,91 @@
 #include <string>
 #include <thread>
 
-#include "arps/receiver.h"
 #include "MaaUtils/NoWarningCV.hpp"
 #include "Platform/PlatformIO.h"
+#include "arps/receiver.h"
 
 namespace asst
 {
-
+// ARPS 截图后端：设备端以 app_process 常驻，经 adb reverse 回连本机，按需请求单帧。
+// 设备端 APK 取自 https://github.com/VisoTC/ARPS/releases/tag/v0.1.2，对应源码的构建命令为 ./gradlew
+// :device:assembleRelease。
 class ArpsCapture
 {
 public:
     struct Config
     {
         std::string compression = "lz4_block";
-        int max_fps = 30;
         std::string capture_mode = "auto";
         bool power_on_if_screen_off = true;
-        bool turn_screen_off = false;
         bool keep_screen_on = true;
         std::string exit_power_mode = "restore_previous";
         std::uint32_t display_id = 0;
         std::uint32_t max_packet_len = arps::kDefaultMaxPacketLen;
     };
 
+    // 已替换 [Adb] / [AdbSerial] 等通用占位符的 adb 命令；[ArpsPort] 与 [ArpsToken] 由本类按会话填充
+    struct Commands
+    {
+        std::string hash;
+        std::string push;
+        std::string reverse;
+        std::string remove_reverse;
+        std::string call;
+    };
+
     ArpsCapture() = default;
-    ~ArpsCapture() { uninit(); }
+    ~ArpsCapture();
 
     ArpsCapture(const ArpsCapture&) = delete;
     ArpsCapture& operator=(const ArpsCapture&) = delete;
 
-    bool init(
-        const std::string& adb_path,
-        const std::string& serial,
-        const std::filesystem::path& apk_local_path,
-        const Config& cfg,
-        PlatformIO* platform_io);
-
+    // 推送设备端 apk。会话在首次截图时建立
+    bool init(const std::filesystem::path& apk_path, Commands commands, Config config, PlatformIO* platform_io);
     void uninit();
 
-    bool inited() const noexcept { return prepared_.load(); }
+    // 建立会话失败后置为 false，本次连接不再尝试 ARPS
+    bool inited() const noexcept { return m_inited; }
 
-    bool warmup();
     std::optional<cv::Mat> screencap();
 
 private:
-    static std::uint16_t pick_free_port();
+    bool device_apk_matches(const std::filesystem::path& apk_path) const;
+    bool open_session();
+    void close_session(const std::string& reason);
+    bool resume_power();
+    bool send_power_control(const std::string& reason, std::optional<bool> keep_screen_on, bool power_on_if_screen_off);
+    std::optional<cv::Mat> request_frame();
+    arps::ArpsReadResult read_reply(arps::ArpsReadStatus expected, const std::string& request_id, int timeout_ms);
+    bool run_command(const std::string& cmd, int64_t timeout_ms);
+    std::string session_command(const std::string& cmd) const;
+    void idle_proc();
 
-    bool run_cmd(const std::string& cmd, int64_t timeout_ms = 30'000);
-    bool run_cmd_out(const std::string& cmd, std::string& out, int64_t timeout_ms = 30'000);
+    static bool check_protocol(const arps::ArpsReadResult& result);
+    static std::optional<cv::Mat> to_bgr(const arps::ArpsFrame& frame);
 
-    bool push_apk();
-    bool ensure_session_locked();
-    bool accept_hello();
-    bool ensure_capture_started_locked();
-    bool ensure_runtime_power_locked();
-    bool send_power_control_locked(
-        const std::string& reason,
-        std::optional<bool> keep_screen_on,
-        std::optional<bool> power_on_if_screen_off);
-    std::optional<arps::ArpsPowerState> wait_power_state_locked(const std::string& request_id, int timeout_ms);
-    void close_session_locked(const std::string& reason);
-    bool reverse_port();
-    bool start_client();
-    void start_idle_release_thread();
-    void stop_idle_release_thread();
-    void idle_release_proc();
-    std::optional<cv::Mat> read_frame();
-    std::optional<cv::Mat> frame_to_bgr(const arps::ArpsFrame& frame);
+    Commands m_commands;
+    Config m_config;
+    PlatformIO* m_platform_io = nullptr;
+    std::atomic_bool m_inited = false;
 
-    std::string adb_path_;
-    std::string serial_;
-    std::filesystem::path apk_local_path_;
-    Config cfg_;
-    PlatformIO* platform_io_ = nullptr;
+    // 以下成员均受 m_mutex 保护
+    std::mutex m_mutex;
+    std::unique_ptr<arps::ArpsReceiver> m_receiver; // 非空即会话已建立
+    std::shared_ptr<IOHandler> m_device_process;
+    std::uint16_t m_port = 0;
+    std::string m_token;
+    std::uint64_t m_request_seq = 0;
+    std::chrono::steady_clock::time_point m_last_capture;
+    bool m_idle = false; // 空闲期间已释放 wake lock，下次截图前需恢复
 
-    std::uint16_t port_ = 0;
-    std::unique_ptr<arps::ArpsReceiver> receiver_;
-    std::shared_ptr<IOHandler> client_handle_;
-    std::atomic_bool prepared_ = false;
-    bool session_active_ = false;
-    bool capture_started_ = false;
-    bool idle_power_released_ = false;
-
-    std::mutex screencap_mutex_;
-    std::condition_variable idle_release_cv_;
-    std::thread idle_release_thread_;
-    std::chrono::steady_clock::time_point last_screencap_time_;
-    bool idle_release_thread_stop_ = false;
-    std::uint64_t power_request_id_ = 0;
+    std::condition_variable m_idle_cv;
+    std::thread m_idle_thread;
+    bool m_stopping = false;
 
     static constexpr int kAcceptTimeoutMs = 10'000;
-    static constexpr int kReadTimeoutMs = 5'000;
-    static constexpr int kIdleReleaseScreenMs = 5'000;
-    static constexpr const char* kListenHost = "127.0.0.1";
-    static constexpr const char* kDeviceApkPath = "/data/local/tmp/arps-device.apk";
-    static constexpr const char* kMainClass = "com.visotc.ARPS.Main";
+    static constexpr int kReadyTimeoutMs = 10'000;
+    static constexpr int kReplyTimeoutMs = 5000;
+    static constexpr auto kIdleDuration = std::chrono::seconds(5);
 };
-
 } // namespace asst

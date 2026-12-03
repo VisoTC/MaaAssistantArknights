@@ -35,9 +35,9 @@ target_compile_definitions(MaaCore PRIVATE ASST_WITH_MAC_SCK=$<BOOL:${WITH_MAC_S
 
 target_include_directories(MaaCore PUBLIC ${PROJECT_SOURCE_DIR}/include PRIVATE
                            .
-                           "${ARPS_NATIVE_DIR}/include"
-                           "${ARPS_NATIVE_DIR}/src"
-                           "${ARPS_NATIVE_DIR}/third_party/lz4")
+                           "${ARPS_NATIVE_DIR}/include")
+set_property(SOURCE "${ARPS_NATIVE_DIR}/src/receiver.cpp" APPEND PROPERTY
+             INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/3rdparty/lz4")
 add_dependencies(MaaCore MaaUtils)
 if(ANDROID)
     find_package(ncnn REQUIRED)
@@ -52,7 +52,7 @@ if(ANDROID)
 else()
     target_link_libraries(MaaCore HeaderOnlyLibraries MaaUtils ${OpenCV_LIBS} fastdeploy_ppocr ONNXRuntime::ONNXRuntime ZLIB::ZLIB Boost::system)
 endif()
-target_sources(MaaCore PRIVATE "${ARPS_NATIVE_DIR}/third_party/lz4/lz4.c")
+target_sources(MaaCore PRIVATE "${PROJECT_SOURCE_DIR}/3rdparty/lz4/lz4.c")
 
 if(WIN32)
     target_link_libraries(MaaCore ws2_32 dxgi)

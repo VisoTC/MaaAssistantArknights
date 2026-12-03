@@ -359,14 +359,14 @@
     <system:String x:Key="Announcement.NotFinishedConfirm2">就是在說你，還點！</system:String>
     <system:String x:Key="Announcement.NotFinishedConfirm3">還點</system:String>
     <system:String x:Key="Announcement.Title">公告</system:String>
-    <system:String x:Key="ArpsCaptureMode">擷取模式</system:String>
-    <system:String x:Key="ArpsCompression">ARPS 壓縮</system:String>
-    <system:String x:Key="ArpsExitPowerMode">退出電源策略</system:String>
+    <system:String x:Key="ArpsExitPowerMode">斷開後的螢幕狀態</system:String>
+    <system:String x:Key="ArpsExitPowerModeKeepOn">保持亮屏</system:String>
+    <system:String x:Key="ArpsExitPowerModeRestorePrevious">恢復連線前狀態</system:String>
+    <system:String x:Key="ArpsExitPowerModeTurnOff">熄屏</system:String>
     <system:String x:Key="ArpsKeepScreenOn">保持螢幕常亮</system:String>
-    <system:String x:Key="ArpsMaxFps">最大 FPS</system:String>
-    <system:String x:Key="ArpsNotEnabledMessage">ARPS 截圖後端未生效，請檢查相關設定</system:String>
+    <system:String x:Key="ArpsNotEnabledMessage">ARPS 截圖後端未生效，請確認裝置為 Android 12 及以上的實體機，並檢查 USB 偵錯連線</system:String>
     <system:String x:Key="ArpsPowerOnIfScreenOff">熄屏時點亮螢幕</system:String>
-    <system:String x:Key="ArpsTurnScreenOff">推流後關閉實體螢幕</system:String>
+    <system:String x:Key="ArpsTip" xml:space="preserve">適用於 Android 12 及以上的實體機，建議使用 USB 偵錯連線。</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.Failed">AttachWindow 綁定視窗失敗，請檢查截圖/輸入方式設定</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.Found">找到視窗 "{0}"</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.MultipleFound">找到 {0} 個 "{1}" 視窗，將使用第一個</system:String>

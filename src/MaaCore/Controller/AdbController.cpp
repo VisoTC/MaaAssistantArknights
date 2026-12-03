@@ -392,27 +392,6 @@ void asst::AdbController::init_ld_extras(const AdbCfg& adb_cfg, const std::strin
 #endif
 }
 
-void asst::AdbController::init_arps(const AdbCfg& adb_cfg)
-{
-    if (adb_cfg.extras.get("type", std::string()) != "ARPS") {
-        return;
-    }
-
-    ArpsCapture::Config cfg;
-    cfg.compression = adb_cfg.extras.get("compression", cfg.compression);
-    cfg.max_fps = adb_cfg.extras.get("max_fps", cfg.max_fps);
-    cfg.capture_mode = adb_cfg.extras.get("capture_mode", cfg.capture_mode);
-    cfg.power_on_if_screen_off = adb_cfg.extras.get("power_on_if_screen_off", cfg.power_on_if_screen_off);
-    cfg.turn_screen_off = adb_cfg.extras.get("turn_screen_off", cfg.turn_screen_off);
-    cfg.keep_screen_on = adb_cfg.extras.get("keep_screen_on", cfg.keep_screen_on);
-    cfg.exit_power_mode = adb_cfg.extras.get("exit_power_mode", cfg.exit_power_mode);
-
-    auto apk = ResDir.get() / "arps" / "arps-device.apk";
-    if (!m_arps.init(m_conn_ctx.adb_path, m_conn_ctx.address, apk, cfg, m_platform_io.get())) {
-        Log.error("ArpsCapture: init failed, will fall back to standard screencap methods");
-    }
-}
-
 void asst::AdbController::init_modavd_extras(const AdbCfg& adb_cfg, const std::string& address)
 {
     // ModAVD 的库自己从连接地址推出实例（adb 端口 = 控制台端口 + 1），这里只需要根目录
@@ -422,6 +401,37 @@ void asst::AdbController::init_modavd_extras(const AdbCfg& adb_cfg, const std::s
         return;
     }
     m_modavd_extras.init(modavd_root, address);
+}
+
+void asst::AdbController::init_arps(const AdbCfg& adb_cfg)
+{
+    LogTraceFunction;
+    using namespace asst::utils::path_literals;
+
+    ArpsCapture::Config config;
+    const auto& extras = adb_cfg.extras;
+    config.compression = extras.get("compression", config.compression);
+    config.capture_mode = extras.get("capture_mode", config.capture_mode);
+    config.power_on_if_screen_off = extras.get("power_on_if_screen_off", config.power_on_if_screen_off);
+    config.keep_screen_on = extras.get("keep_screen_on", config.keep_screen_on);
+    config.exit_power_mode = extras.get("exit_power_mode", config.exit_power_mode);
+
+    const auto apk_path = ResDir.get() / "arps"_p / "arps-device.apk"_p;
+    auto arps_cmd_rep = [&](const std::string& cfg_cmd) {
+        return utils::string_replace_all(
+            m_conn_ctx.replace_cmd(cfg_cmd),
+            { { "[ArpsLocalPath]", utils::path_to_utf8_string(apk_path) } });
+    };
+    ArpsCapture::Commands commands {
+        .hash = arps_cmd_rep(adb_cfg.hash_arps),
+        .push = arps_cmd_rep(adb_cfg.push_arps),
+        .reverse = arps_cmd_rep(adb_cfg.reverse_arps),
+        .remove_reverse = arps_cmd_rep(adb_cfg.remove_reverse_arps),
+        .call = arps_cmd_rep(adb_cfg.call_arps),
+    };
+    if (!m_arps.init(apk_path, std::move(commands), std::move(config), m_platform_io.get())) {
+        LogError << __FUNCTION__ << "| ARPS init failed, fall back to standard screencap methods";
+    }
 }
 
 void asst::AdbController::close_socket() noexcept
@@ -767,6 +777,26 @@ bool asst::AdbController::screencap(cv::Mat& image_payload, bool allow_reconnect
     };
 
     image_payload = cv::Mat(); // 清空缓存
+    if (m_adb.screencap_method == AdbProperty::ScreencapMethod::UnknownYet && m_arps.inited()) {
+        // 用户显式选择了 ARPS，可用时直接使用，不参与测速
+        const auto start_time = steady_clock::now();
+        if (auto image = m_arps.screencap()) {
+            const auto cost = duration_cast<milliseconds>(steady_clock::now() - start_time).count();
+            image_payload = std::move(*image);
+            m_adb.screencap_method = AdbProperty::ScreencapMethod::ARPS;
+            m_inited = true;
+            LogInfo << __FUNCTION__ << "| use ARPS, cost:" << cost << "ms";
+            json::value info = json::object {
+                { "uuid", m_uuid },
+                { "what", "FastestWayToScreencap" },
+                { "details", json::object { { "method", "ARPS" }, { "cost", cost } } },
+            };
+            callback(AsstMsg::ConnectionInfo, info);
+            return true;
+        }
+        LogWarn << __FUNCTION__ << "| ARPS is unavailable, try other screencap methods";
+    }
+
     if (m_adb.screencap_method == AdbProperty::ScreencapMethod::UnknownYet) {
         std::vector<std::pair<AdbProperty::ScreencapMethod, std::string>> all_methods_cost;
         auto fastest_method = AdbProperty::ScreencapMethod::UnknownYet;
@@ -887,35 +917,6 @@ bool asst::AdbController::screencap(cv::Mat& image_payload, bool allow_reconnect
             }
         }
 #endif
-        if (m_arps.inited()) {
-            start_time = steady_clock::now();
-            if (m_arps.warmup()) {
-                auto duration = duration_cast<milliseconds>(steady_clock::now() - start_time);
-                Log.info("ARPS warmup cost", duration.count(), "ms");
-            }
-            else {
-                Log.info("ARPS warmup failed");
-            }
-
-            start_time = steady_clock::now();
-            auto img_opt = m_arps.screencap();
-            if (img_opt) {
-                auto duration = duration_cast<milliseconds>(steady_clock::now() - start_time);
-                image_payload = img_opt.value();
-                if (duration < min_cost) {
-                    fastest_method = AdbProperty::ScreencapMethod::ARPS;
-                    m_inited = true;
-                    min_cost = duration;
-                }
-                Log.info("ARPS cost", duration.count(), "ms");
-                all_methods_cost.emplace_back(AdbProperty::ScreencapMethod::ARPS, std::to_string(duration.count()));
-            }
-            else {
-                Log.info("ARPS is not supported");
-                all_methods_cost.emplace_back(AdbProperty::ScreencapMethod::ARPS, "???");
-            }
-        }
-
         m_adb.screencap_method = fastest_method;
 
         static const std::unordered_map<AdbProperty::ScreencapMethod, std::string> MethodName = {
@@ -928,7 +929,6 @@ bool asst::AdbController::screencap(cv::Mat& image_payload, bool allow_reconnect
             { AdbProperty::ScreencapMethod::MumuExtras, "MumuExtras" },
             { AdbProperty::ScreencapMethod::LDExtras, "LDExtras" },
 #endif
-            { AdbProperty::ScreencapMethod::ARPS, "ARPS" },
         };
         Log.info("The fastest way is", MethodName.at(m_adb.screencap_method), ", cost:", min_cost.count(), "ms");
         if (m_adb.screencap_method != AdbProperty::ScreencapMethod::UnknownYet) {
@@ -1011,18 +1011,11 @@ bool asst::AdbController::screencap(cv::Mat& image_payload, bool allow_reconnect
         } break;
 #endif
         case AdbProperty::ScreencapMethod::ARPS: {
-            auto img_opt = m_arps.screencap();
-            screencap_result = img_opt.has_value() ? ScreencapResult::Success : ScreencapResult::Reprobe;
-
-            if (screencap_result != ScreencapResult::Success && allow_reconnect) {
-                m_arps.uninit();
-                init_arps(m_conn_ctx.adb_cfg);
-                img_opt = m_arps.screencap();
-                screencap_result = img_opt.has_value() ? ScreencapResult::Success : ScreencapResult::Reprobe;
-            }
-
-            if (screencap_result == ScreencapResult::Success) {
-                image_payload = img_opt.value();
+            // 会话重建由 ArpsCapture 内部处理，失败即交回上层重新探测
+            auto image = m_arps.screencap();
+            screencap_result = image ? ScreencapResult::Success : ScreencapResult::Reprobe;
+            if (image) {
+                image_payload = std::move(*image);
             }
         } break;
         default:
@@ -1502,11 +1495,11 @@ bool asst::AdbController::connect(const std::string& adb_path, const std::string
     else if (config == "LDPlayer") {
         init_ld_extras(adb_cfg, address);
     }
-    else if (config == "ARPS") {
-        init_arps(adb_cfg);
-    }
     else if (config == "ModAVD") {
         init_modavd_extras(adb_cfg, address);
+    }
+    else if (config == "ARPS") {
+        init_arps(adb_cfg);
     }
     if (need_exit()) {
         return false;

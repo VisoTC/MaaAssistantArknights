@@ -15,15 +15,7 @@ namespace MaaWpfGui.Configuration.Single.Settings.ConnectionExtra;
 
 public class ArpsExtra : BaseExtra
 {
-    public string Compression { get; set; } = "lz4_block";
-
-    public int MaxFps { get; set; } = 30;
-
-    public string CaptureMode { get; set; } = "auto";
-
     public bool PowerOnIfScreenOff { get; set; } = true;
-
-    public bool TurnScreenOff { get; set; }
 
     public bool KeepScreenOn { get; set; } = true;
 

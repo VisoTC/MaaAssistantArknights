@@ -359,14 +359,15 @@
     <system:String x:Key="Announcement.NotFinishedConfirm2">Yes, you — still clicking</system:String>
     <system:String x:Key="Announcement.NotFinishedConfirm3">Still clicking</system:String>
     <system:String x:Key="Announcement.Title">Announcement</system:String>
-    <system:String x:Key="ArpsCaptureMode">Capture Mode</system:String>
-    <system:String x:Key="ArpsCompression">ARPS Compression</system:String>
-    <system:String x:Key="ArpsExitPowerMode">Exit Power Mode</system:String>
+    <system:String x:Key="ArpsExitPowerMode">Screen after disconnect</system:String>
+    <system:String x:Key="ArpsExitPowerModeKeepOn">Keep on</system:String>
+    <system:String x:Key="ArpsExitPowerModeRestorePrevious">Restore previous state</system:String>
+    <system:String x:Key="ArpsExitPowerModeTurnOff">Turn off</system:String>
     <system:String x:Key="ArpsKeepScreenOn">Keep screen on</system:String>
-    <system:String x:Key="ArpsMaxFps">Max FPS</system:String>
-    <system:String x:Key="ArpsNotEnabledMessage">ARPS screenshot backend not enabled, please check related settings</system:String>
+    <system:String x:Key="ArpsNotEnabledMessage">ARPS screenshot backend is not active. Make sure the device is a physical device running Android 12 or later, and check the USB debugging connection</system:String>
     <system:String x:Key="ArpsPowerOnIfScreenOff">Wake screen if off</system:String>
-    <system:String x:Key="ArpsTurnScreenOff">Turn physical screen off after stream starts</system:String>
+    <system:String x:Key="ArpsTip" xml:space="preserve">For physical devices running Android 12 or later.
+A USB debugging connection is recommended.</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.Failed">AttachWindow failed, please check screencap/input method settings</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.Found">Found window "{0}"</system:String>
     <system:String x:Key="Asst.Connection.AttachWindow.MultipleFound">Found {0} "{1}" windows, using the first one</system:String>
